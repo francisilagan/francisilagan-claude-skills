@@ -1,8 +1,8 @@
 ---
 name: ship-ticket
-description: Take a GitHub issue from Ready to merged with no human in the loop — claim it, implement it through the gauntlet (ticket mode, draft PR), then loop a fresh code review (built-in `code-review` plus an acceptance-criteria check) and a fresh fixer sub-agent until a review round produces no fixes or only Low-severity findings, wait for CI, and squash-merge. Use when the user says "ship ticket", "pick up a ticket and implement it end to end", or "/ship-ticket".
-argument-hint: "[#issue | issue URL] [2|4|6]  (no issue = top Ready item on the board)"
-allowed-tools: Bash, Read, Write, Edit, Grep, Glob, Agent, Skill
+description: Take a Plane ticket from Todo to merged with no human in the loop — claim it, implement it through the gauntlet (ticket mode, draft PR), then loop a fresh code review (built-in `code-review` plus an acceptance-criteria check) and a fresh fixer sub-agent until a review round produces no fixes or only Low-severity findings, wait for CI, and squash-merge. Use when the user says "ship ticket", "pick up a ticket and implement it end to end", or "/ship-ticket".
+argument-hint: "[PROJECT-N | Plane work item URL] [2|4|6]  (no ticket = top Todo item in the repo's Plane project)"
+allowed-tools: Bash, Read, Write, Edit, Grep, Glob, Agent, Skill, ToolSearch, mcp__plane__workitem, mcp__plane__workitem_comment, mcp__plane__workitem_link, mcp__plane__label, mcp__plane__state, mcp__plane__member, mcp__plane__project
 ---
 
 Ship **$ARGUMENTS** end to end. You are the orchestrator: you pick the ticket, run the
@@ -11,21 +11,25 @@ yourself — sub-agents do that. The user has authorised this skill to push, ope
 and merge without asking; that authorisation covers only the PR this run creates.
 
 Read the repo's CLAUDE.md / AGENTS.md first: its test commands, byte-pin rules and commit
-convention go into every sub-agent prompt verbatim.
+convention go into every sub-agent prompt verbatim, and it names the repo's Plane project.
+Tickets live in Plane; talk to it only through the `mcp__plane__*` tools, as the gauntlet's
+ticket mode describes (project, states by group, `needs-human` label, the 60-calls-a-minute limit).
 
 ## 1. Pick the ticket
 
-- Issue given → use it.
-- No issue → `gh-board items --status Ready --unassigned --repo <owner/repo>` (JSON lines).
-  Take the highest priority (`P0` < `P1` < `P2` …), then oldest `created_at`. Prefer items
-  labelled `agent-ready` when priorities tie. Skip anything labelled `needs-human`. Announce the pick in one line and go.
-- Stop and report if the issue is closed, assigned to someone else, or not `Ready`.
+- Ticket given → use it.
+- No ticket → `mcp__plane__workitem list` on the repo's project (page through with `cursor`;
+  `fields=name,sequence_id,state,priority,labels,assignees,created_at`). Keep tickets whose state is
+  in the `unstarted` group (Todo), with no assignee and without the `needs-human` label, and never one
+  the repo's docs mark as owner-only. Take the highest priority (`urgent` > `high` > `medium` > `low` >
+  `none`), then the oldest `created_at`. Announce the pick in one line and go.
+- Stop and report if the ticket is Done or Cancelled, assigned to someone else, or not in Todo.
 
 ## 2. Implement — gauntlet, ticket mode
 
-Invoke the `francis:gauntlet` skill with `<pack?> #<n>`. Ticket mode claims the issue, branches
-off `origin/<default>`, opens the draft PR with `Closes #<n>`, commits each stage locally, pushes
-once at completion, and marks the PR ready. If the gauntlet ends **blocked** (`needs-human`) — including a spec gate that posted behavioural assumptions to the issue — stop here and report.
+Invoke the `francis:gauntlet` skill with `<pack?> <IDENTIFIER>`. Ticket mode claims the ticket, branches
+off `origin/<default>`, opens the draft PR with `Plane: <IDENTIFIER>` and links it on the ticket, commits each stage locally, pushes
+once at completion, and marks the PR ready. If the gauntlet ends **blocked** (`needs-human`) — including a spec gate that posted behavioural assumptions to the ticket — stop here and report.
 
 Record: PR number, branch, and the base ref `origin/<default>`.
 
@@ -50,7 +54,8 @@ when your turn ends). Its brief:
 > wrongly implemented acceptance criterion is at least Medium. Low means a minor
 > defect or improvement that cannot lose data, break a criterion, or break the build.
 
-Pass it the spec (the issue body + comments from `gh issue view <n> --comments`, plus
+Pass it the spec (the ticket's description and comments, read with `mcp__plane__workitem` and
+`mcp__plane__workitem_comment`, as plain text, plus
 `.claude/specs/gauntlet/<slug>/acceptance.feature` if the gauntlet wrote one), the repo's
 CLAUDE.md / AGENTS.md rules, and the declined ledger rows. Keep its report at
 `.claude/specs/gauntlet/<slug>/review-round-<k>.md`.
@@ -65,7 +70,7 @@ test/lint/typecheck commands and byte-pin rules, and this brief:
 > Triage every finding. For each, decide **FIX** or **DECLINE**. Fix hard violations and
 > real spec gaps/bugs. Judgement-call smells: fix when the change is small and clearly
 > better; decline when a documented repo standard endorses the code, when the fix is
-> scope creep beyond the issue, or when it would churn stable code for taste. Never
+> scope creep beyond the ticket, or when it would churn stable code for taste. Never
 > decline a missing or wrongly implemented acceptance-criterion finding without
 > quoting the spec line that shows it is actually met.
 > Add or adjust tests for every behavioural fix; never weaken or delete an assertion to
@@ -82,8 +87,8 @@ Append its table to the ledger. Then:
   commits. Low-only fixes are not reviewed again: the severity floor, not a round
   count, is what ends the loop.
 - **It made commits and the round had a High or Medium finding** → next round (back to 3a).
-- **The same finding has been FIXed twice and raised a third time** → blocked: comment the ledger on the PR and issue, add `needs-human`
-  (`gh label create needs-human --color B60205` if missing), `git push` so the PR holds
+- **The same finding has been FIXed twice and raised a third time** → blocked: comment the ledger on the PR and the ticket, add the ticket's `needs-human` label
+  (create it with `color #B60205` if missing), `git push` so the PR holds
   the fixes, convert the PR back to draft
   (`gh pr ready <pr> --undo`), stop and report.
 
@@ -113,12 +118,13 @@ No approval step — the clean review loop plus green CI is the gate.
    fixer (it resolves conflicts itself, or uses a `resolving-merge-conflicts` skill if one is installed), push, and go back to 4.
 3. `gh pr merge <pr> --squash --delete-branch --match-head-commit <headRefOid>` — the
    squash subject is the PR title, which the gauntlet wrote in commit convention.
-4. Confirm Done: the issue is closed (`gh issue view <n> --json state`), and CI on the
+4. Confirm Done: move the ticket to the project's `completed` state (Done) with
+   `mcp__plane__workitem update`, comment `<p>Merged in PR #&lt;pr&gt; (&lt;merge sha&gt;).</p>` on it, and check CI on the
    merge commit is green (`gh run list --branch <default> --commit <sha>`; watch it in
    the foreground with the same `timeout 540` loop). If the merge commit goes red, report it immediately — don't revert
    on your own.
 
 ## Report
 
-Five lines at most: issue + PR link, pack, review rounds and fixed/declined counts,
+Five lines at most: ticket identifier + PR link, pack, review rounds and fixed/declined counts,
 CI result on the merge commit, anything declined that the user should look at.
